@@ -1,0 +1,15 @@
+services:
+  oilshop:
+    build: .
+    image: oilshop-counter:1.0.0
+    container_name: oilshop-counter
+    ports:
+      - "8000:8000"
+    environment:
+      OILSHOP_DB: /data/oilshop.db
+    volumes:
+      - oilshop-data:/data
+    restart: unless-stopped
+
+volumes:
+  oilshop-data:
