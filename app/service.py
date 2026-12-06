@@ -4,8 +4,9 @@
 - 封账前份额 floor(total_oil * net_seed / total_seed)，向下取整；
 - 可领量 = 份额 - 实领 - 待回报预留；
 - 封账时停记新油，取整余下的克按（余数降序、户号升序）每户补 1 克；
-- 同单同重量重报回放原结果，改报/超预留拒绝且不改账；
-- 所有写操作在 BEGIN IMMEDIATE 事务内完成，并发开单不会超领。
+- 回报实领可为 0（农户未取油）：领单办结，本单预留全额退回可领量；
+- 同单同重量重报回放原结果，改报/超预留拒绝且不改账；并发抢报先入账者为准；
+- 所有写操作在 BEGIN IMMEDIATE 事务内完成，并发开单/回报都会串行化。
 """
 
 from __future__ import annotations
@@ -270,12 +271,14 @@ def report_slip(req: schemas.ReportSlipRequest) -> schemas.ReportSlipResponse:
         if slip is None:
             raise NotFound(f"领单号 {req.slip_no} 不存在")
 
-        # 同单重报：同重量回放原结果；改报退回且不改账
+        # 同单重报：同重量回放原结果；改报退回且不改账。
+        # 两柜员并发抢报同一待报单时，先取得写锁的一笔先入账；后一笔在本事务
+        # 内看到的已是 reported，即按“后到退回”处理，不会重复记账。
         if slip["status"] == "reported":
             if req.actual_g != slip["actual_g"]:
                 raise Conflict(
                     f"领单 {req.slip_no} 已按 {slip['actual_g']} 克报过实领，"
-                    "改报被退回，账目未变"
+                    "本笔改报被退回，账目未变"
                 )
             replayed = True
             returned = slip["reserved_g"] - slip["actual_g"]
@@ -285,9 +288,10 @@ def report_slip(req: schemas.ReportSlipRequest) -> schemas.ReportSlipResponse:
                     f"实领 {req.actual_g} 克超过领单 {req.slip_no} 预留 "
                     f"{slip['reserved_g']} 克，退回且不改账"
                 )
+            # actual_g = 0 表示农户未取油：领单办结，预留全额退回可领量
             conn.execute(
                 "UPDATE slip SET status = 'reported', actual_g = ?, reported_at = ? "
-                "WHERE slip_no = ?",
+                "WHERE slip_no = ? AND status = 'pending'",
                 (req.actual_g, _now(), req.slip_no),
             )
             replayed = False

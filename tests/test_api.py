@@ -332,3 +332,370 @@ def test_persistence_across_restart(tmp_path, monkeypatch):
         # floor 150/350 合 500，无余数
         assert body["bonus_total_g"] == 0
         assert c2.get("/api/status").json()["status"] == "closed"
+
+
+# ---------- 8. 0 克回报：农户未取油 ----------
+
+
+def _seed_open_household(client, grams=100):
+    """开批一户，入账 grams 克，可领量即 grams。"""
+    _open(client, [{"household_no": 1, "net_seed_g": 100}])
+    _barrel(client, 1, grams)
+
+
+def test_zero_report_before_close_returns_full_reserve(client):
+    _seed_open_household(client, 100)
+    s1 = _slip(client, 1, 40)
+    s2 = _slip(client, 1, 20)
+    st = client.get("/api/status").json()
+    assert _hv(st, 1)["reserved_g"] == 60
+    assert _hv(st, 1)["available_g"] == 40
+
+    rep = _report(client, s1["slip_no"], 0)
+    assert rep["actual_g"] == 0
+    assert rep["returned_g"] == 40          # 全额退回本单预留
+    assert rep["replayed"] is False
+    assert rep["available_g_after"] == 80   # 40 + 退回的 40（另一单 20 仍占着）
+    assert rep["batch_status"]["status"] == "open"
+
+    st = client.get("/api/status").json()
+    slip1 = next(s for s in st["slips"] if s["slip_no"] == s1["slip_no"])
+    assert slip1["status"] == "reported"
+    assert slip1["actual_g"] == 0
+    assert slip1["reported_at"] is not None
+    h = _hv(st, 1)
+    assert h["taken_g"] == 0                # 0 克不占已实领
+    assert h["reserved_g"] == 20            # 只剩另一张待报单
+    assert h["available_g"] == 80
+    assert _hv(st, 1)["available_g"] > 0
+
+    # 退回的油可再开单领取
+    s3 = _slip(client, 1, 80)
+    assert s3["available_g_after"] == 0
+
+    # 0 克单已办结，不再列在待回报名单
+    st = client.get("/api/status").json()
+    assert s2["slip_no"] in st["pending_slips"]
+    assert s1["slip_no"] not in st["pending_slips"]
+    assert s3["slip_no"] in st["pending_slips"]
+
+
+def test_zero_report_after_force_close(client):
+    _seed_open_household(client, 100)
+    s1 = _slip(client, 1, 40)
+    # 有待办时默认封账被退回
+    assert client.post("/api/batch/close", json={}).status_code == 409
+    # force 封账，待办单与预留保留
+    body = client.post("/api/batch/close", json={"force": True}).json()
+    assert body["kept_pending_slips"] == [s1["slip_no"]]
+
+    rep = _report(client, s1["slip_no"], 0)
+    assert rep["actual_g"] == 0
+    assert rep["returned_g"] == 40
+    assert rep["batch_status"]["status"] == "closed"
+    st = client.get("/api/status").json()
+    h = _hv(st, 1)
+    assert h["taken_g"] == 0
+    assert h["reserved_g"] == 0
+    assert h["available_g"] == 100          # 封账后份额不变（无补克）
+    assert st["pending_slips"] == []
+
+    # 退回的油封账后仍可再开单
+    s2 = _slip(client, 1, 100)
+    _report(client, s2["slip_no"], 100)
+    st = client.get("/api/status").json()
+    assert _hv(st, 1)["available_g"] == 0
+
+
+def test_zero_report_replay_and_change(client):
+    _seed_open_household(client, 100)
+    s1 = _slip(client, 1, 30)
+    rep = _report(client, s1["slip_no"], 0)
+    assert rep["replayed"] is False
+
+    again = _report(client, s1["slip_no"], 0)
+    assert again["replayed"] is True
+    assert again["actual_g"] == 0
+    assert again["returned_g"] == 30
+    st = client.get("/api/status").json()
+    assert len(st["slips"]) == 1             # 同额重报只记一笔
+    assert _hv(st, 1)["available_g"] == 100
+    assert _hv(st, 1)["taken_g"] == 0
+
+    # 已报 0 克再改报正克数 -> 409 且不改账
+    r = _report(client, s1["slip_no"], 5, expected=409)
+    assert "改报" in r["detail"]
+    st = client.get("/api/status").json()
+    assert st["slips"][0]["actual_g"] == 0
+    assert _hv(st, 1)["taken_g"] == 0
+
+
+def test_zero_report_negative_rejected(client):
+    _seed_open_household(client, 100)
+    s1 = _slip(client, 1, 10)
+    r = _report(client, s1["slip_no"], -1, expected=422)
+    st = client.get("/api/status").json()
+    assert st["slips"][0]["status"] == "pending"
+    assert _hv(st, 1)["reserved_g"] == 10
+
+
+# ---------- 9. 两柜台并发抢报同一待报单：先入账为准，后到退回 ----------
+
+
+def test_concurrent_reports_first_wins(client):
+    _seed_open_household(client, 100)
+    s1 = _slip(client, 1, 50)
+    slip_no = s1["slip_no"]
+
+    results: list[tuple[int, dict]] = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(2)
+
+    def worker(grams: int):
+        barrier.wait()
+        r = client.post(
+            "/api/slips/report", json={"slip_no": slip_no, "actual_g": grams}
+        )
+        with lock:
+            results.append((r.status_code, r.json()))
+
+    threads = [
+        threading.Thread(target=worker, args=(0,)),
+        threading.Thread(target=worker, args=(30,)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    ok = [body for status, body in results if status == 200]
+    rejected = [body for status, body in results if status == 409]
+    assert len(ok) == 1, results
+    assert len(rejected) == 1, results
+    assert "改报" in rejected[0]["detail"]
+
+    st = client.get("/api/status").json()
+    assert len(st["slips"]) == 1             # 只记一笔
+    slip = st["slips"][0]
+    assert slip["status"] == "reported"
+    assert slip["actual_g"] == ok[0]["actual_g"]
+    h = _hv(st, 1)
+    assert h["reserved_g"] == 0
+    # 以先入账那笔为准：实际领了 g 克，可领 = 100 - g
+    assert h["taken_g"] == ok[0]["actual_g"]
+    assert h["available_g"] == 100 - ok[0]["actual_g"]
+    assert st["pending_slips"] == []
+
+
+def test_concurrent_same_amount_reports_record_once(client):
+    _seed_open_household(client, 100)
+    s1 = _slip(client, 1, 40)
+    slip_no = s1["slip_no"]
+
+    results: list[int] = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(6)
+
+    def worker():
+        barrier.wait()
+        r = client.post(
+            "/api/slips/report", json={"slip_no": slip_no, "actual_g": 0}
+        )
+        with lock:
+            results.append(r.status_code)
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert all(code == 200 for code in results), results
+    st = client.get("/api/status").json()
+    assert len(st["slips"]) == 1
+    assert st["slips"][0]["actual_g"] == 0
+    assert _hv(st, 1)["available_g"] == 100
+    assert _hv(st, 1)["taken_g"] == 0
+
+
+def test_report_write_failure_keeps_original(client, monkeypatch):
+    """写入失败时，原预留与待办照旧（事务整体回滚）。"""
+    from app import service
+
+    _seed_open_household(client, 100)
+    s1 = _slip(client, 1, 30)
+    slip_no = s1["slip_no"]
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("模拟写入失败")
+
+    # 让回报在 UPDATE 之后、提交之前抛错，验证已写入的改动随事务回滚
+    with monkeypatch.context() as m:
+        m.setattr(service, "_available", boom)
+        with pytest.raises(RuntimeError):
+            client.post("/api/slips/report", json={"slip_no": slip_no, "actual_g": 0})
+
+    st = client.get("/api/status").json()
+    slip = next(s for s in st["slips"] if s["slip_no"] == slip_no)
+    assert slip["status"] == "pending"
+    assert slip["actual_g"] is None
+    assert _hv(st, 1)["reserved_g"] == 30
+    assert _hv(st, 1)["available_g"] == 70
+    assert slip_no in st["pending_slips"]
+
+
+# ---------- 10. 旧卷升级：沿用旧账与单号，升级中断后可重来 ----------
+
+
+_OLD_SCHEMA_SQL = """
+CREATE TABLE batch (
+    batch_id     INTEGER PRIMARY KEY CHECK (batch_id = 1),
+    status       TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+    total_seed_g INTEGER NOT NULL CHECK (total_seed_g > 0),
+    created_at   TEXT NOT NULL,
+    closed_at    TEXT
+);
+CREATE TABLE household (
+    household_no  INTEGER PRIMARY KEY CHECK (household_no > 0),
+    net_seed_g    INTEGER NOT NULL CHECK (net_seed_g > 0),
+    final_bonus_g INTEGER NOT NULL DEFAULT 0 CHECK (final_bonus_g >= 0)
+);
+CREATE TABLE oil_barrel (
+    barrel_no INTEGER PRIMARY KEY CHECK (barrel_no > 0),
+    net_oil_g INTEGER NOT NULL CHECK (net_oil_g > 0),
+    booked_at TEXT NOT NULL
+);
+CREATE TABLE slip (
+    slip_no      INTEGER PRIMARY KEY CHECK (slip_no > 0),
+    household_no INTEGER NOT NULL REFERENCES household(household_no),
+    reserved_g   INTEGER NOT NULL CHECK (reserved_g > 0),
+    actual_g     INTEGER CHECK (actual_g IS NULL OR actual_g > 0),
+    status       TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending', 'reported')),
+    created_at   TEXT NOT NULL,
+    reported_at  TEXT
+);
+CREATE INDEX idx_slip_household ON slip(household_no, status);
+"""
+
+
+def _make_old_volume(path):
+    """按旧版结构造一份带存量账目的库（旧 CHECK actual_g > 0）。"""
+    import sqlite3 as s3
+
+    conn = s3.connect(path, isolation_level=None)
+    conn.executescript(_OLD_SCHEMA_SQL)
+    conn.executescript(
+        """
+        INSERT INTO batch VALUES (1, 'open', 1000, '2026-01-01T00:00:00+00:00', NULL);
+        INSERT INTO household VALUES (1, 400, 0), (2, 600, 0);
+        INSERT INTO oil_barrel VALUES (1, 700, '2026-01-02T00:00:00+00:00');
+        INSERT INTO slip VALUES
+            (1, 1, 100, 80, 'reported',
+             '2026-01-03T00:00:00+00:00', '2026-01-03T01:00:00+00:00'),
+            (2, 1, 50, NULL, 'pending', '2026-01-04T00:00:00+00:00', NULL);
+        """
+    )
+    conn.close()
+
+
+def test_old_volume_upgrade_keeps_accounts_and_slip_numbers(tmp_path, monkeypatch):
+    db = tmp_path / "old_volume.db"
+    monkeypatch.setenv("OILSHOP_DB", str(db))
+    _make_old_volume(db)
+
+    from app import main
+    from app.database import init_db
+
+    init_db()
+    with TestClient(main.app) as c:
+        st = c.get("/api/status").json()
+        # 旧账完整：批次、桶油、两户、两张旧单（单号原样）
+        assert st["status"] == "open"
+        assert st["total_oil_g"] == 700
+        assert [h["household_no"] for h in st["households"]] == [1, 2]
+        assert [s["slip_no"] for s in st["slips"]] == [1, 2]
+        assert st["slips"][0]["actual_g"] == 80
+        assert st["slips"][1]["status"] == "pending"
+        assert st["pending_slips"] == [2]
+        assert _hv(st, 1)["taken_g"] == 80
+        assert _hv(st, 1)["reserved_g"] == 50
+        assert _hv(st, 1)["available_g"] == 150  # floor(700*400/1000)=280 -80-50
+
+        # 旧待报单继续可办，且现在能报 0 克
+        rep = _report(c, 2, 0)
+        assert rep["returned_g"] == 50
+        st = c.get("/api/status").json()
+        assert st["pending_slips"] == []
+        assert _hv(st, 1)["available_g"] == 200
+
+        # 旧已报单同额重报仍回放
+        old = _report(c, 1, 80)
+        assert old["replayed"] is True
+
+        # 新单号接着旧号递增
+        new_slip = _slip(c, 2, 10)
+        assert new_slip["slip_no"] == 3
+
+
+def test_upgrade_interruption_keeps_old_accounts_then_retries(tmp_path, monkeypatch):
+    """升级中途失败/被中断：原账完整保留；重启后重新升级成功。"""
+    import sqlite3 as s3
+
+    db = tmp_path / "interrupted.db"
+    monkeypatch.setenv("OILSHOP_DB", str(db))
+    _make_old_volume(db)
+
+    def snapshot():
+        conn = s3.connect(db)
+        conn.row_factory = s3.Row
+        try:
+            return {
+                "batch": [dict(r) for r in conn.execute("SELECT * FROM batch")],
+                "households": [
+                    dict(r) for r in conn.execute("SELECT * FROM household")
+                ],
+                "barrels": [
+                    dict(r) for r in conn.execute("SELECT * FROM oil_barrel")
+                ],
+                "slips": [dict(r) for r in conn.execute("SELECT * FROM slip")],
+            }
+        finally:
+            conn.close()
+
+    before = snapshot()
+
+    # 第一次启动：模拟升级尚未提交就被强杀（事务回滚/进程中断）
+    from app import database
+
+    def interrupted(conn):  # 在换名之前抛错，模拟中断
+        conn.execute("DROP TABLE IF EXISTS slip__v2")
+        conn.execute(database._SLIP_TABLE_V2)
+        raise KeyboardInterrupt("模拟升级中途中断")
+
+    with monkeypatch.context() as m:
+        m.setattr(database, "_migrate_v1_to_v2", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            database.init_db()
+
+    # 中断后重启前的账册：与升级前逐项一致，且没有残留影子表
+    assert snapshot() == before
+    conn = s3.connect(db)
+    leftovers = conn.execute(
+        "SELECT name FROM sqlite_master WHERE name LIKE 'slip__%'"
+    ).fetchall()
+    conn.close()
+    assert leftovers == []
+
+    # 重启后自动继续升级，成功且数据仍在
+    from app import main
+    from app.database import init_db
+
+    init_db()
+    with TestClient(main.app) as c:
+        st = c.get("/api/status").json()
+        assert [s["slip_no"] for s in st["slips"]] == [1, 2]
+        assert st["total_oil_g"] == 700
+        # 升级后的库能落 0 克
+        rep = _report(c, 2, 0)
+        assert rep["actual_g"] == 0

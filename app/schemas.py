@@ -31,7 +31,10 @@ class CreateSlipRequest(BaseModel):
 
 class ReportSlipRequest(BaseModel):
     slip_no: int = Field(gt=0, description="领单号")
-    actual_g: int = Field(gt=0, description="实领油重，单位克")
+    actual_g: int = Field(
+        ge=0,
+        description="实领油重，单位克；0 表示农户未取油，领单办结并全额退回预留",
+    )
 
 
 class CloseBatchRequest(BaseModel):
@@ -104,8 +107,8 @@ class ReportSlipResponse(BaseModel):
     slip_no: int
     household_no: int
     reserved_g: int
-    actual_g: int
-    returned_g: int = Field(description="少领退回可领量的克数")
+    actual_g: int = Field(description="实领克数；0 表示未取油，整单预留全额退回")
+    returned_g: int = Field(description="少领退回可领量的克数（报 0 时为全部预留）")
     replayed: bool = Field(description="true=同单同重量重报，直接回放原结果")
     available_g_after: int
     batch_status: BatchStatus

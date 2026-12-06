@@ -27,6 +27,7 @@ app = FastAPI(
     description=(
         "几户合批榨油的柜台分账服务。开批登记各户净籽重，桶油逐桶入账（整数克），"
         "按净籽比例向下取整分配；柜员按户开领单预留，回报实领后少领退回；"
+        "实领可报 0 克（农户临时未取油），领单办结、本单预留全额退回；"
         "封账时按取整余数（余数降序、户号升序）每户补一克。SQLite 持久化，重启续办。"
     ),
     lifespan=lifespan,
@@ -106,7 +107,7 @@ def create_slip(req: schemas.CreateSlipRequest) -> schemas.CreateSlipResponse:
 @app.post(
     "/api/slips/report",
     response_model=schemas.ReportSlipResponse,
-    summary="回报实领：少领退回可领量；同单同重量重报回放，改报/超预留退回",
+    summary="回报实领：0 克=未取油、整单退回；少领退回；同额重报回放，改报/超预留退回",
 )
 def report_slip(req: schemas.ReportSlipRequest) -> schemas.ReportSlipResponse:
     return service.report_slip(req)
